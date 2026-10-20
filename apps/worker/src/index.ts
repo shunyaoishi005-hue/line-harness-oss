@@ -119,6 +119,8 @@ export type Env = {
     OPENAI_API_KEY?: string; // Backward-compatible alias for AI_API_KEY
     OPENAI_API_BASE_URL?: string; // Backward-compatible alias for AI_API_BASE_URL
     OPENAI_MODEL?: string; // Backward-compatible alias for AI_MODEL
+    AI_USAGE_TOKEN?: string; // Optional: sends AI token usage to the usage dashboard
+    AI_USAGE_URL?: string; // Optional: usage dashboard ingest URL (both URL and token are required to send)
     // Phase 5 self-update — consumed by /admin/update/*. Defaults live in
     // wrangler.toml [vars]; secrets (CF_API_TOKEN, ADMIN_API_KEY) come from
     // `wrangler secret put`. All are optional at the type level so the rest

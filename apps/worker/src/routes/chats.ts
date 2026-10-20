@@ -15,8 +15,18 @@ import {
   jstNow,
 } from '@line-crm/db';
 import type { Env } from '../index.js';
+import { openAiUsageEvent, reportAiUsage } from '../services/ai-usage.js';
 
 const chats = new Hono<Env>();
+
+// テスト等で ExecutionContext が無いと c.executionCtx は例外になるため、無ければ undefined を返す
+function executionContextOf(c: { executionCtx: { waitUntil(promise: Promise<unknown>): void } }) {
+  try {
+    return c.executionCtx;
+  } catch {
+    return undefined;
+  }
+}
 
 function clampLoadingSeconds(value: number | undefined): number {
   const n = Number.isFinite(value) ? Math.floor(value as number) : 5;
@@ -287,6 +297,7 @@ function buildAiDraftPrompts(input: {
 async function generateAiDraftWithModel(
   env: Env['Bindings'],
   prompts: { system: string; user: string },
+  ctx?: { waitUntil(promise: Promise<unknown>): void },
 ): Promise<{ draft: string; warnings: string[] }> {
   const apiKey = env.AI_API_KEY || env.OPENAI_API_KEY;
   if (!apiKey) {
@@ -298,6 +309,9 @@ async function generateAiDraftWithModel(
   const model = env.AI_MODEL || env.OPENAI_MODEL || 'gpt-4o-mini';
 
   const callModel = async (userPrompt: string, maxTokens: number) => {
+    const startedAt = Date.now();
+    const report = (ok: boolean, usage?: Parameters<typeof openAiUsageEvent>[0]['usage']) =>
+      reportAiUsage(env, ctx, openAiUsageEvent({ baseUrl, model, feature: '返信下書き', ok, usage, latencyMs: Date.now() - startedAt }));
     const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -316,13 +330,16 @@ async function generateAiDraftWithModel(
     });
 
     if (!response.ok) {
+      report(false);
       const detail = truncateText(await response.text(), 500);
       throw new Error(`AI_PROVIDER_ERROR:${response.status}:${detail}`);
     }
 
     const data = await response.json() as {
       choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+      usage?: Parameters<typeof openAiUsageEvent>[0]['usage'];
     };
+    report(true, data.usage);
     const draft = data.choices?.[0]?.message?.content?.trim();
     if (!draft) throw new Error('AI_EMPTY_DRAFT');
     return {
@@ -914,7 +931,7 @@ chats.post('/api/chats/:id/ai-draft', async (c) => {
       draftMemo: body.draftMemo?.trim() || '',
     });
 
-    const generated = await generateAiDraftWithModel(c.env, prompts);
+    const generated = await generateAiDraftWithModel(c.env, prompts, executionContextOf(c));
     warnings.push(...generated.warnings);
     const draftId = await insertAiDraftLog(c.env.DB, {
       ...logContext,
