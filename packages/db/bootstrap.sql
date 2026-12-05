@@ -891,6 +891,19 @@ CREATE TABLE timerex_bookings (
   UNIQUE(config_id, external_id)
 );
 
+CREATE TABLE timerex_staff_reminders (
+  id            TEXT PRIMARY KEY,
+  booking_id    TEXT NOT NULL REFERENCES timerex_bookings(id) ON DELETE CASCADE,
+  kind          TEXT NOT NULL CHECK (kind IN ('staff_day_before','staff_morning','staff_minutes_before')),
+  scheduled_at  TEXT NOT NULL,
+  sent_at       TEXT,
+  status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed','failed_permanent','cancelled')),
+  retry_count   INTEGER NOT NULL DEFAULT 0,
+  last_error    TEXT,
+  created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  UNIQUE(booking_id, kind)
+);
+
 CREATE TABLE timerex_webhook_configs (
   id                 TEXT PRIMARY KEY,
   name               TEXT NOT NULL,
@@ -899,7 +912,7 @@ CREATE TABLE timerex_webhook_configs (
   is_active          INTEGER NOT NULL DEFAULT 1,
   created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
   updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
-);
+, staff_friend_ids TEXT, staff_chat_user_ids TEXT);
 
 CREATE TABLE tracked_links (
   id TEXT PRIMARY KEY,
@@ -1136,6 +1149,9 @@ CREATE INDEX idx_timerex_bookings_guest_email
 
 CREATE INDEX idx_timerex_reminders_status_scheduled
   ON timerex_booking_reminders(status, scheduled_at);
+
+CREATE INDEX idx_timerex_staff_reminders_status_scheduled
+  ON timerex_staff_reminders(status, scheduled_at);
 
 CREATE UNIQUE INDEX idx_tracked_links_short_code
   ON tracked_links (short_code) WHERE short_code IS NOT NULL;

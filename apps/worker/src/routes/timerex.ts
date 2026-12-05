@@ -11,6 +11,14 @@ import {
   findFriendByTimerexBookingCode,
   markTimerexBookingCodeUsed,
 } from '../services/timerex-booking-codes.js';
+import {
+  cancelStaffRemindersForBooking,
+  chatMentions,
+  isGoogleChatWebhook,
+  parseIdList,
+  postToBookingThread,
+  scheduleStaffRemindersForBooking,
+} from '../services/timerex-staff-reminders.js';
 
 const timerex = new Hono<Env>();
 
@@ -21,6 +29,12 @@ interface TimerexConfigRow {
   name: string;
   line_account_id: string;
   notify_webhook_url: string | null;
+  staff_friend_ids: string | null;
+  staff_chat_user_ids: string | null;
+}
+
+function hasStaffReminderTargets(config: TimerexConfigRow): boolean {
+  return parseIdList(config.staff_friend_ids).length > 0 || parseIdList(config.staff_chat_user_ids).length > 0;
 }
 
 interface ExtractedTimerexBooking {
@@ -390,14 +404,6 @@ async function createDashboardNotification(
     .run();
 }
 
-function isGoogleChatWebhook(url: string): boolean {
-  try {
-    return new URL(url).hostname === 'chat.googleapis.com';
-  } catch {
-    return false;
-  }
-}
-
 function displayValue(value: string | null | undefined): string {
   return value && value.trim() ? value : '\u672a\u53d6\u5f97';
 }
@@ -473,15 +479,28 @@ async function notifyExternalWebhook(
   const webhookUrl = config.notify_webhook_url;
   if (!webhookUrl) return;
 
-  const payload = isGoogleChatWebhook(webhookUrl)
-    ? { text: operatorNotificationText(config, bookingId, booking, matchedBy) }
-    : {
-        event: `timerex.${booking.status}`,
-        bookingId,
-        lineAccountId: config.line_account_id,
-        matchedBy,
-        booking,
-      };
+  if (isGoogleChatWebhook(webhookUrl)) {
+    // One thread per booking: this notice starts it, staff reminders reply to it.
+    const mentions = chatMentions(config.staff_chat_user_ids);
+    const lead =
+      booking.status === 'cancelled'
+        ? 'この面談はキャンセルされました。'
+        : '新しい面談の予約が入りました。前日・当日のリマインドはこのスレッドに届きます。';
+    const text = [
+      mentions ? `${mentions} ${lead}` : lead,
+      operatorNotificationText(config, bookingId, booking, matchedBy),
+    ].join('\n');
+    await postToBookingThread(webhookUrl, bookingId, text);
+    return;
+  }
+
+  const payload = {
+    event: `timerex.${booking.status}`,
+    bookingId,
+    lineAccountId: config.line_account_id,
+    matchedBy,
+    booking,
+  };
 
   await fetch(webhookUrl, {
     method: 'POST',
@@ -588,7 +607,7 @@ timerex.post('/api/integrations/timerex/webhook/:configId', async (c) => {
   const configId = c.req.param('configId');
   const config = await c.env.DB
     .prepare(
-      `SELECT id, name, line_account_id, notify_webhook_url
+      `SELECT id, name, line_account_id, notify_webhook_url, staff_friend_ids, staff_chat_user_ids
          FROM timerex_webhook_configs
         WHERE id = ? AND is_active = 1`,
     )
@@ -613,8 +632,12 @@ timerex.post('/api/integrations/timerex/webhook/:configId', async (c) => {
 
   if (booking.status === 'cancelled') {
     await cancelTimerexRemindersForBooking(c.env.DB, bookingId);
+    await cancelStaffRemindersForBooking(c.env.DB, bookingId);
   } else {
     await scheduleIfLinked(c.env.DB, bookingId, booking, friendMatch.friendId);
+    if (booking.status === 'booked' && hasStaffReminderTargets(config)) {
+      await scheduleStaffRemindersForBooking(c.env.DB, bookingId, booking.startsAt);
+    }
   }
 
   c.executionCtx.waitUntil(

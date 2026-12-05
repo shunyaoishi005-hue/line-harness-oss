@@ -27,6 +27,10 @@ import { runEventBookingExpirer } from './services/event-booking-expirer.js';
 import { sendEventBookingNotification } from './services/event-booking-notifier.js';
 import { sendBookingNotification } from './services/booking-notifier.js';
 import { processDueTimerexReminders } from './services/timerex-reminders.js';
+import {
+  processDueStaffReminders,
+  sweepUpcomingBookingsForStaffReminders,
+} from './services/timerex-staff-reminders.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
 import { authMiddleware } from './middleware/auth.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
@@ -1009,6 +1013,19 @@ async function scheduled(
     }
   } catch (e) {
     console.error('timerex-reminders error:', e);
+  }
+
+  try {
+    const now = new Date();
+    const swept = await sweepUpcomingBookingsForStaffReminders(env.DB, now);
+    const result = await processDueStaffReminders(env.DB, { now });
+    if (swept + result.sent + result.failed + result.skipped > 0) {
+      console.log(
+        `[timerex-staff-reminders] swept=${swept} sent=${result.sent} failed=${result.failed} skipped=${result.skipped}`,
+      );
+    }
+  } catch (e) {
+    console.error('timerex-staff-reminders error:', e);
   }
 
   // Cross-account duplicate detection — disabled.

@@ -61,7 +61,8 @@
     "052_timerex_booking_codes.sql",
     "053_timerex_reminders_two_days_before.sql",
     "054_ref_tracking_meta_browser_ids.sql",
-    "055_meta_lead_outbox.sql"
+    "055_meta_lead_outbox.sql",
+    "056_timerex_staff_reminders.sql"
   ],
-  "migrationCount": 62
+  "migrationCount": 63
 }
