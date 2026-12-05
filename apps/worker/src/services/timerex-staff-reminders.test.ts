@@ -40,11 +40,12 @@ describe('computeStaffReminders', () => {
   // 2026-12-04 13:00 JST
   const start = '2026-12-04T04:00:00.000Z';
 
-  it('creates day-before 18:00, morning 08:00 and 15-minutes-before reminders (JST)', () => {
+  it('creates day-before 18:00, morning 08:00, 1-hour and 15-minutes-before reminders (JST)', () => {
     const out = computeStaffReminders(start, new Date('2026-12-01T00:00:00Z'));
     expect(out).toEqual([
       { kind: 'staff_day_before', scheduled_at: '2026-12-03T09:00:00.000Z' },
       { kind: 'staff_morning', scheduled_at: '2026-12-03T23:00:00.000Z' },
+      { kind: 'staff_hour_before', scheduled_at: '2026-12-04T03:00:00.000Z' },
       { kind: 'staff_minutes_before', scheduled_at: '2026-12-04T03:45:00.000Z' },
     ]);
   });
@@ -52,12 +53,12 @@ describe('computeStaffReminders', () => {
   it('drops the morning reminder when the meeting starts within an hour of it', () => {
     // 08:30 JST
     const out = computeStaffReminders('2026-12-03T23:30:00.000Z', new Date('2026-12-01T00:00:00Z'));
-    expect(out.map((r) => r.kind)).toEqual(['staff_day_before', 'staff_minutes_before']);
+    expect(out.map((r) => r.kind)).toEqual(['staff_day_before', 'staff_hour_before', 'staff_minutes_before']);
   });
 
   it('drops reminders already in the past', () => {
     const out = computeStaffReminders(start, new Date('2026-12-04T00:00:00Z'));
-    expect(out.map((r) => r.kind)).toEqual(['staff_minutes_before']);
+    expect(out.map((r) => r.kind)).toEqual(['staff_hour_before', 'staff_minutes_before']);
   });
 
   it('returns nothing for a missing or invalid start', () => {
@@ -148,73 +149,83 @@ describe('scheduling and sending', () => {
   const reminders = () =>
     sqlite.prepare('SELECT kind, status, scheduled_at FROM timerex_staff_reminders ORDER BY scheduled_at').all();
 
-  it('sweeps upcoming bookings once and sends due reminders to Chat thread and LINE', async () => {
+  const run = (now: string) =>
+    processDueStaffReminders(db, { now: new Date(now), makeLineClient: () => ({ pushMessage: push }) });
+  const statusOf = (kind: string) =>
+    sqlite.prepare('SELECT status, retry_count, last_error FROM timerex_staff_reminders WHERE kind = ?').get(kind) as {
+      status: string;
+      retry_count: number;
+      last_error: string | null;
+    };
+
+  it('posts Chat reminders in the booking thread and sends LINE only one hour before', async () => {
     const t0 = new Date('2026-12-02T00:00:00Z');
     expect(await sweepUpcomingBookingsForStaffReminders(db, t0)).toBe(1);
     expect(await sweepUpcomingBookingsForStaffReminders(db, t0)).toBe(0);
-    expect(reminders()).toHaveLength(3);
+    expect(reminders()).toHaveLength(4);
 
-    // Day before 18:05 JST
-    const t1 = new Date('2026-12-03T09:05:00Z');
-    const result = await processDueStaffReminders(db, { now: t1, makeLineClient: () => ({ pushMessage: push }) });
-    expect(result).toEqual({ sent: 1, failed: 0, skipped: 0 });
-
+    // Day before 18:05 JST: Chat only
+    expect(await run('2026-12-03T09:05:00Z')).toEqual({ sent: 1, failed: 0, skipped: 0 });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(new URL(url).searchParams.get('messageReplyOption')).toBe('REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD');
     const payload = JSON.parse(String(init.body));
     expect(payload.thread).toEqual({ threadKey: 'timerex-booking-bk' });
     expect(payload.text.startsWith('<users/999>\n【明日の面談】')).toBe(true);
-
-    // Only the following staff friend gets the LINE push
-    expect(push).toHaveBeenCalledTimes(1);
-    expect(push.mock.calls[0][0]).toBe('U-staff');
-
-    expect(reminders().map((r) => (r as { status: string }).status)).toEqual(['sent', 'pending', 'pending']);
+    expect(push).not.toHaveBeenCalled();
 
     // Running again does not resend
-    await processDueStaffReminders(db, { now: t1, makeLineClient: () => ({ pushMessage: push }) });
+    await run('2026-12-03T09:05:00Z');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Morning 08:05 JST: Chat only
+    await run('2026-12-03T23:05:00Z');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(push).not.toHaveBeenCalled();
+
+    // 1 hour before (12:00 JST): LINE only, to the following staff friend
+    expect(await run('2026-12-04T03:00:00Z')).toEqual({ sent: 1, failed: 0, skipped: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(push).toHaveBeenCalledTimes(1);
+    expect(push.mock.calls[0][0]).toBe('U-staff');
+    expect(push.mock.calls[0][1][0].text.startsWith('【1時間後に面談です】')).toBe(true);
+
+    // 15 minutes before: Chat only
+    await run('2026-12-04T03:45:00Z');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(new Set(reminders().map((r) => (r as { status: string }).status))).toEqual(new Set(['sent']));
   });
 
-  it('marks sent when one channel works even if the other fails', async () => {
+  it('retries a Chat reminder when the post fails', async () => {
     fetchMock.mockResolvedValue(new Response('bad', { status: 500 }));
     await scheduleStaffRemindersForBooking(db, 'bk', '2026-12-04T04:00:00.000Z', new Date('2026-12-02T00:00:00Z'));
-    const result = await processDueStaffReminders(db, {
-      now: new Date('2026-12-03T09:05:00Z'),
-      makeLineClient: () => ({ pushMessage: push }),
-    });
-    expect(result.sent).toBe(1);
-    const row = sqlite.prepare(`SELECT status, last_error FROM timerex_staff_reminders WHERE kind='staff_day_before'`).get() as {
-      status: string;
-      last_error: string;
-    };
-    expect(row.status).toBe('sent');
-    expect(row.last_error).toContain('chat: Google Chat 500');
+    expect((await run('2026-12-03T09:05:00Z')).failed).toBe(1);
+    expect(statusOf('staff_day_before')).toMatchObject({ status: 'failed', retry_count: 1 });
+    expect(statusOf('staff_day_before').last_error).toContain('chat: Google Chat 500');
   });
 
-  it('retries when every channel fails', async () => {
-    fetchMock.mockResolvedValue(new Response('bad', { status: 500 }));
+  it('retries the LINE reminder when the push fails', async () => {
     push.mockRejectedValue(new Error('line down'));
-    await scheduleStaffRemindersForBooking(db, 'bk', '2026-12-04T04:00:00.000Z', new Date('2026-12-02T00:00:00Z'));
-    const result = await processDueStaffReminders(db, {
-      now: new Date('2026-12-03T09:05:00Z'),
-      makeLineClient: () => ({ pushMessage: push }),
-    });
-    expect(result.failed).toBe(1);
-    const row = sqlite.prepare(`SELECT status, retry_count FROM timerex_staff_reminders WHERE kind='staff_day_before'`).get();
-    expect(row).toEqual({ status: 'failed', retry_count: 1 });
+    await scheduleStaffRemindersForBooking(db, 'bk', '2026-12-04T04:00:00.000Z', new Date('2026-12-04T02:00:00Z'));
+    expect((await run('2026-12-04T03:00:00Z')).failed).toBe(1);
+    expect(statusOf('staff_hour_before')).toMatchObject({ status: 'failed', retry_count: 1 });
   });
 
   it('skips stale reminders instead of sending them late', async () => {
     await scheduleStaffRemindersForBooking(db, 'bk', '2026-12-04T04:00:00.000Z', new Date('2026-12-02T00:00:00Z'));
-    // 12/4 03:30Z = day-before reminder is 18.5h late, morning is 4.5h late
-    const result = await processDueStaffReminders(db, {
-      now: new Date('2026-12-04T03:30:00Z'),
-      makeLineClient: () => ({ pushMessage: push }),
-    });
-    expect(result).toEqual({ sent: 0, failed: 0, skipped: 2 });
-    expect(push).not.toHaveBeenCalled();
+    // 12/4 03:30Z: day-before is 18.5h late and morning 4.5h late (skipped); 1-hour LINE is 30 min late (sent)
+    expect(await run('2026-12-04T03:30:00Z')).toEqual({ sent: 1, failed: 0, skipped: 2 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels reminders whose channel is not configured', async () => {
+    sqlite.exec(`UPDATE timerex_webhook_configs SET staff_chat_user_ids = NULL`);
+    await scheduleStaffRemindersForBooking(db, 'bk', '2026-12-04T04:00:00.000Z', new Date('2026-12-02T00:00:00Z'));
+    expect(await run('2026-12-03T09:05:00Z')).toEqual({ sent: 0, failed: 0, skipped: 1 });
+    expect(statusOf('staff_day_before')).toMatchObject({ status: 'cancelled', last_error: 'no channel' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('cancels pending reminders and reschedules on a time change', async () => {
@@ -223,6 +234,7 @@ describe('scheduling and sending', () => {
     expect(reminders().map((r) => (r as { scheduled_at: string }).scheduled_at)).toEqual([
       '2026-12-04T09:00:00.000Z',
       '2026-12-04T23:00:00.000Z',
+      '2026-12-05T03:00:00.000Z',
       '2026-12-05T03:45:00.000Z',
     ]);
     await cancelStaffRemindersForBooking(db, 'bk');

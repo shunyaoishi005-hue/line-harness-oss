@@ -894,7 +894,7 @@ CREATE TABLE timerex_bookings (
 CREATE TABLE timerex_staff_reminders (
   id            TEXT PRIMARY KEY,
   booking_id    TEXT NOT NULL REFERENCES timerex_bookings(id) ON DELETE CASCADE,
-  kind          TEXT NOT NULL CHECK (kind IN ('staff_day_before','staff_morning','staff_minutes_before')),
+  kind          TEXT NOT NULL CHECK (kind IN ('staff_day_before','staff_morning','staff_hour_before','staff_minutes_before')),
   scheduled_at  TEXT NOT NULL,
   sent_at       TEXT,
   status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed','failed_permanent','cancelled')),

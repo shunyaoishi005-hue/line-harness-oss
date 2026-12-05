@@ -4,14 +4,26 @@ import { LineClient } from '@line-crm/line-sdk';
  * Reminders for the staff member who runs a TimeRex interview.
  *
  * - Google Chat: every booking gets its own thread (threadKey = booking id).
- *   The booking notice is the first post, reminders are replies, and each
- *   post mentions the configured staff.
- * - LINE: the configured staff friends get a push for each reminder.
+ *   The booking notice is the first post; the day-before, morning and
+ *   15-minutes-before reminders are replies that mention the configured staff.
+ * - LINE: the configured staff friends get a single push one hour before.
  *
  * Independent of whether the guest was linked to a LINE friend.
  */
 
-export type TimerexStaffReminderKind = 'staff_day_before' | 'staff_morning' | 'staff_minutes_before';
+export type TimerexStaffReminderKind =
+  | 'staff_day_before'
+  | 'staff_morning'
+  | 'staff_hour_before'
+  | 'staff_minutes_before';
+
+/** Which channel delivers each reminder. */
+const CHAT_KINDS: ReadonlySet<TimerexStaffReminderKind> = new Set([
+  'staff_day_before',
+  'staff_morning',
+  'staff_minutes_before',
+]);
+const LINE_KINDS: ReadonlySet<TimerexStaffReminderKind> = new Set(['staff_hour_before']);
 
 export interface ComputedStaffReminder {
   kind: TimerexStaffReminderKind;
@@ -21,6 +33,7 @@ export interface ComputedStaffReminder {
 const JST_OFFSET_MS = 9 * 3600_000;
 const MAX_RETRY = 3;
 const MINUTES_BEFORE = 15;
+const HOUR_BEFORE_MS = 60 * 60_000;
 /** Skip the morning reminder when the meeting is this close to it. */
 const MORNING_MIN_GAP_MS = 60 * 60_000;
 /** Do not send reminders whose time has long passed (e.g. after downtime). */
@@ -60,6 +73,11 @@ export function computeStaffReminders(
   const morning = atJstHourOnDay(startMs, 0, 8);
   if (morning.getTime() > nowMs && startMs - morning.getTime() >= MORNING_MIN_GAP_MS) {
     out.push({ kind: 'staff_morning', scheduled_at: morning.toISOString() });
+  }
+
+  const hourBefore = new Date(startMs - HOUR_BEFORE_MS);
+  if (hourBefore.getTime() > nowMs) {
+    out.push({ kind: 'staff_hour_before', scheduled_at: hourBefore.toISOString() });
   }
 
   const minutesBefore = new Date(startMs - MINUTES_BEFORE * 60_000);
@@ -237,6 +255,7 @@ function formValue(rawPayload: string | null, fieldTypes: string[]): string | nu
 const HEADINGS: Record<TimerexStaffReminderKind, string> = {
   staff_day_before: '【明日の面談】',
   staff_morning: '【本日の面談】',
+  staff_hour_before: '【1時間後に面談です】',
   staff_minutes_before: `【まもなく面談（${MINUTES_BEFORE}分前）】`,
 };
 
@@ -323,7 +342,13 @@ export async function processDueStaffReminders(
     let delivered = 0;
 
     // Google Chat thread reply with mention
-    if (isGoogleChatWebhook(row.notify_webhook_url) && parseIdList(row.staff_chat_user_ids).length > 0) {
+    let attempted = 0;
+    if (
+      CHAT_KINDS.has(row.kind) &&
+      isGoogleChatWebhook(row.notify_webhook_url) &&
+      parseIdList(row.staff_chat_user_ids).length > 0
+    ) {
+      attempted++;
       try {
         await postToBookingThread(
           row.notify_webhook_url!,
@@ -337,8 +362,9 @@ export async function processDueStaffReminders(
     }
 
     // LINE push to staff friends
-    const friendIds = parseIdList(row.staff_friend_ids);
+    const friendIds = LINE_KINDS.has(row.kind) ? parseIdList(row.staff_friend_ids) : [];
     if (friendIds.length > 0) {
+      attempted++;
       const friends = await db
         .prepare(
           `SELECT id, line_user_id FROM friends
@@ -359,6 +385,16 @@ export async function processDueStaffReminders(
       if ((friends.results ?? []).length === 0) errors.push('line: no following staff friend');
     }
 
+    if (attempted === 0) {
+      // This reminder's channel is not configured for this config.
+      await db
+        .prepare(`UPDATE timerex_staff_reminders SET status = 'cancelled', last_error = 'no channel' WHERE id = ?`)
+        .bind(row.id)
+        .run();
+      skipped++;
+      continue;
+    }
+
     if (delivered > 0) {
       // At least one channel reached the staff: do not resend (would duplicate the others).
       await db
@@ -370,7 +406,7 @@ export async function processDueStaffReminders(
       const status = row.retry_count + 1 >= MAX_RETRY ? 'failed_permanent' : 'failed';
       await db
         .prepare(`UPDATE timerex_staff_reminders SET status = ?, last_error = ? WHERE id = ?`)
-        .bind(status, (errors.join(' / ') || 'no channel configured').slice(0, 500), row.id)
+        .bind(status, (errors.join(' / ') || 'unknown error').slice(0, 500), row.id)
         .run();
       failed++;
     }

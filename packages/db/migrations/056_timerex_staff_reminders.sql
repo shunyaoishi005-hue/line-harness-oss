@@ -1,5 +1,5 @@
 -- Reminders for the staff member who runs the interview (not the guest).
--- staff_friend_ids: comma-separated friends.id that receive LINE reminders.
+-- staff_friend_ids: comma-separated friends.id that receive the LINE reminder (1 hour before).
 -- staff_chat_user_ids: comma-separated Google Chat user ids ("users/123..." or "123...") mentioned in the thread.
 ALTER TABLE timerex_webhook_configs ADD COLUMN staff_friend_ids TEXT;
 ALTER TABLE timerex_webhook_configs ADD COLUMN staff_chat_user_ids TEXT;
@@ -7,7 +7,7 @@ ALTER TABLE timerex_webhook_configs ADD COLUMN staff_chat_user_ids TEXT;
 CREATE TABLE IF NOT EXISTS timerex_staff_reminders (
   id            TEXT PRIMARY KEY,
   booking_id    TEXT NOT NULL REFERENCES timerex_bookings(id) ON DELETE CASCADE,
-  kind          TEXT NOT NULL CHECK (kind IN ('staff_day_before','staff_morning','staff_minutes_before')),
+  kind          TEXT NOT NULL CHECK (kind IN ('staff_day_before','staff_morning','staff_hour_before','staff_minutes_before')),
   scheduled_at  TEXT NOT NULL,
   sent_at       TEXT,
   status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','failed','failed_permanent','cancelled')),
